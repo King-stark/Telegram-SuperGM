@@ -1,118 +1,9 @@
-// Cloudflare Worker 入口（Turnstile + Durable Object 验证状态 + 相册聚合）
-const VERIFICATION_TTL_MS = 15 * 60 * 1000;
+// Cloudflare Worker 入口（Turnstile + KV 验证状态 + 相册聚合）
+const VERIFICATION_TTL_SECONDS = 900;
+const VERIFICATION_TTL_MS = VERIFICATION_TTL_SECONDS * 1000;
 const VERIFICATION_RESEND_COOLDOWN_MS = 60 * 1000;
-
-// 每个 Telegram 用户对应一个实例，串行化验证更新并提供强一致存储。
-export class VerificationCoordinator {
-  constructor(ctx, env) {
-    this.ctx = ctx;
-    this.env = env;
-  }
-
-  async fetch(request) {
-    return this.ctx.blockConcurrencyWhile(async () => {
-      if (request.method !== "POST") return jsonResponse({ ok: false, error: "method not allowed" }, 405);
-      const url = new URL(request.url);
-      const body = await request.json();
-      if (url.pathname === "/message") return jsonResponse(await this.handleMessage(body));
-      if (url.pathname === "/complete") {
-        const result = await this.completeVerification(body);
-        return jsonResponse(result, result.ok ? 200 : 410);
-      }
-      return jsonResponse({ ok: false, error: "not found" }, 404);
-    });
-  }
-
-  async loadState() {
-    return (await this.ctx.storage.get("state")) || {
-      verified: false,
-      verifiedThroughUpdateId: 0,
-      lastGatedUpdateId: 0,
-      pending: null,
-      lastCompletedToken: null,
-    };
-  }
-
-  async handleMessage({ msg, updateId, publicBase }) {
-    const userId = Number(msg?.chat?.id);
-    if (!Number.isSafeInteger(userId) || !Number.isSafeInteger(updateId) || updateId < 0) {
-      throw new Error("invalid private verification update");
-    }
-
-    const state = await this.loadState();
-
-    // 平滑接管旧版本已经写入 KV 的验证状态。
-    if (!state.verified && await this.env.TOPIC_MAP.get(`verified:${userId}`)) {
-      state.verified = true;
-      state.verifiedAt = Date.now();
-      state.verifiedThroughUpdateId = 0;
-      state.pending = null;
-      await this.ctx.storage.put("state", state);
-    }
-
-    if (state.verified) {
-      // 验证完成前已经处理过的更新，即使重试也绝不能进入普通转发路径。
-      return { allow: updateId > Number(state.verifiedThroughUpdateId || 0) };
-    }
-
-    if (!this.env.TURNSTILE_SITEKEY || !this.env.TURNSTILE_SECRET) {
-      throw new Error("Turnstile is not configured");
-    }
-
-    state.lastGatedUpdateId = Math.max(Number(state.lastGatedUpdateId || 0), updateId);
-    const now = Date.now();
-    if (!state.pending || Number(state.pending.expiresAt) <= now) {
-      state.pending = {
-        token: `${userId}.${crypto.randomUUID()}`,
-        expiresAt: now + VERIFICATION_TTL_MS,
-        lastSentAt: 0,
-      };
-    }
-
-    const shouldSend = now - Number(state.pending.lastSentAt || 0) >= VERIFICATION_RESEND_COOLDOWN_MS;
-    // 先持久化 gated update 和 token；发送失败后重试仍复用同一 token。
-    await this.ctx.storage.put("state", state);
-    if (!shouldSend) return { allow: false };
-
-    const base = (this.env.PUBLIC_BASE || publicBase || "").replace(/\/$/, "");
-    if (!base) throw new Error("PUBLIC_BASE is not configured and request origin is unavailable");
-    const link = `${base}/verify?token=${encodeURIComponent(state.pending.token)}`;
-    const res = await tgCall(this.env, "sendMessage", {
-      chat_id: userId,
-      text: `⚠️ 请先完成人机验证：<a href="${escapeHtml(link)}">点击前往</a>\n\n验证链接 15 分钟内有效。验证完成后，请回到 Telegram 发送新消息。`,
-      parse_mode: "HTML",
-      disable_web_page_preview: true,
-    });
-    if (!res.ok) {
-      throw new Error(`sendMessage verification link failed: ${res.error_code || "unknown"} ${res.description || ""}`);
-    }
-
-    state.pending.lastSentAt = Date.now();
-    await this.ctx.storage.put("state", state);
-    return { allow: false };
-  }
-
-  async completeVerification({ token, legacy = false }) {
-    const state = await this.loadState();
-    if (state.verified) {
-      // 仅允许原链接幂等重试，不能用任意 token 给已验证用户触发通知。
-      if (legacy || (token && token === state.lastCompletedToken)) return { ok: true };
-      return { ok: false, error: "验证链接无效" };
-    }
-
-    if (!legacy) {
-      if (!state.pending || state.pending.token !== token) return { ok: false, error: "验证链接无效，请重新获取" };
-      if (Number(state.pending.expiresAt) <= Date.now()) return { ok: false, error: "验证链接已过期，请重新获取" };
-    }
-    state.verified = true;
-    state.verifiedAt = Date.now();
-    state.verifiedThroughUpdateId = Number(state.lastGatedUpdateId || 0);
-    state.pending = null;
-    state.lastCompletedToken = legacy ? null : token;
-    await this.ctx.storage.put("state", state);
-    return { ok: true };
-  }
-}
+// Telegram webhook 重试可能持续一段时间，门控记录用于阻止旧更新误转发。
+const VERIFICATION_GATE_TTL_SECONDS = 48 * 60 * 60;
 
 export default {
   async fetch(request, env, ctx) {
@@ -322,56 +213,141 @@ async function markThreadReopened(threadId, env) {
   }
 }
 
-// Turnstile 验证与 Durable Object 状态交互
+// Turnstile + KV 验证。token 和门控记录均使用不可变 key，避免并发覆盖导致链接失效。
 async function handleVerificationMessage(msg, env, updateId, publicBase) {
-  const stub = getVerificationStub(msg.chat.id, env);
-  const response = await stub.fetch("https://verification/message", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ msg, updateId, publicBase }),
+  const userId = Number(msg.chat.id);
+  const verified = await getVerifiedRecord(userId, env);
+  if (verified) return canForwardVerifiedMessage(msg, updateId, verified, env);
+
+  if (!env.TURNSTILE_SITEKEY || !env.TURNSTILE_SECRET) {
+    throw new Error("Turnstile is not configured");
+  }
+
+  const now = Date.now();
+  // 先记录每一个被拦截的更新；验证完成后，重放同一更新不得进入转发路径。
+  await env.TOPIC_MAP.put(
+    `verify_gate:${userId}:${updateId}`,
+    JSON.stringify({ createdAt: now }),
+    { expirationTtl: VERIFICATION_GATE_TTL_SECONDS },
+  );
+
+  const pendingKey = `verify_pending:${userId}`;
+  let pending = await getVerificationJson(pendingKey, env);
+  if (!pending || typeof pending.token !== "string" || Number(pending.expiresAt) <= now) {
+    pending = {
+      token: `${userId}.${crypto.randomUUID()}`,
+      updateId,
+      expiresAt: now + VERIFICATION_TTL_MS,
+      lastSentAt: 0,
+    };
+  }
+
+  const tokenKey = `verify:${pending.token}`;
+  const tokenRecord = await getVerificationJson(tokenKey, env);
+  const remainingTtl = Math.max(60, Math.ceil((Number(pending.expiresAt) - now) / 1000));
+  if (!tokenRecord || Number(tokenRecord.uid) !== userId || Number(tokenRecord.expiresAt) !== Number(pending.expiresAt)) {
+    // 并发请求可能产生不同 token，但每个 token 都独立有效，不会互相覆盖。
+    await env.TOPIC_MAP.put(tokenKey, JSON.stringify({
+      uid: userId,
+      updateId: Number(pending.updateId) || updateId,
+      expiresAt: Number(pending.expiresAt),
+    }), { expirationTtl: remainingTtl });
+  }
+
+  const shouldSend = now - Number(pending.lastSentAt || 0) >= VERIFICATION_RESEND_COOLDOWN_MS;
+  // 发送前先保存 pending，失败后重试可复用同一 token。
+  await env.TOPIC_MAP.put(pendingKey, JSON.stringify(pending), { expirationTtl: remainingTtl });
+  if (!shouldSend) return false;
+
+  const base = (env.PUBLIC_BASE || publicBase || "").replace(/\/$/, "");
+  if (!base) throw new Error("PUBLIC_BASE is not configured and request origin is unavailable");
+  const link = `${base}/verify?token=${encodeURIComponent(pending.token)}`;
+  const res = await tgCall(env, "sendMessage", {
+    chat_id: userId,
+    text: `⚠️ 请先完成人机验证：<a href="${escapeHtml(link)}">点击前往</a>\n\n验证链接 15 分钟内有效。验证完成后，请回到 Telegram 发送新消息。`,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
   });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error || "verification coordinator failed");
-  return Boolean(result.allow);
+
+  if (!res.ok) {
+    const errorCode = Number(res.error_code || 0);
+    if (errorCode >= 400 && errorCode < 500 && errorCode !== 429) {
+      // 永久错误不再触发 webhook 无限重试；冷却后可由新消息再次尝试。
+      pending.lastSentAt = Date.now();
+      await env.TOPIC_MAP.put(pendingKey, JSON.stringify(pending), { expirationTtl: remainingTtl });
+      console.error("verification link permanent delivery failure", { error_code: errorCode });
+      return false;
+    }
+    throw new Error(`sendMessage verification link failed: ${res.error_code || "unknown"} ${res.description || ""}`);
+  }
+
+  pending.lastSentAt = Date.now();
+  await env.TOPIC_MAP.put(pendingKey, JSON.stringify(pending), { expirationTtl: remainingTtl });
+  return false;
 }
 
-function getVerificationStub(userId, env) {
-  const namespace = env.VERIFICATION_COORDINATOR;
-  if (!namespace) throw new Error("VERIFICATION_COORDINATOR binding is missing");
-  return namespace.get(namespace.idFromName(String(userId)));
+async function getVerificationJson(key, env) {
+  const raw = await env.TOPIC_MAP.get(key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    // KV 读写异常仍会抛出；这里仅将损坏数据视为可重建的验证记录。
+    return null;
+  }
+}
+
+async function getVerifiedRecord(userId, env) {
+  const raw = await env.TOPIC_MAP.get(`verified:${userId}`);
+  if (!raw) return null;
+  // 仅明确兼容旧版本写入的 "1"，损坏或未知状态必须重新验证，不能放行。
+  if (raw === "1") return { legacy: true };
+  try {
+    const record = JSON.parse(raw);
+    if (record && Number.isFinite(Number(record.verifiedAt))) return record;
+  } catch {}
+  return null;
+}
+
+async function canForwardVerifiedMessage(msg, updateId, verified, env) {
+  if (verified.legacy) return true;
+  if (updateId <= Number(verified.verifiedThroughUpdateId || 0)) return false;
+
+  const gate = await env.TOPIC_MAP.get(`verify_gate:${msg.chat.id}:${updateId}`);
+  if (gate) return false;
+
+  // 门控记录过期或 KV 尚未同步时，使用消息原始时间兜底，宁可拦截也不误发旧消息。
+  const messageTime = Number(msg.date) * 1000;
+  if (!Number.isFinite(messageTime) || !Number.isFinite(Number(verified.verifiedAt))) return false;
+  return messageTime > Number(verified.verifiedAt);
 }
 
 async function completeVerification(token, env) {
-  let userId;
-  let legacy = false;
-  const separator = token.indexOf(".");
-  if (separator > 0) {
-    userId = Number(token.slice(0, separator));
-    if (!Number.isSafeInteger(userId)) return { ok: false, error: "验证链接无效" };
-  } else {
-    // 兼容本次升级前、仍在 15 分钟有效期内的 Turnstile token。
-    const record = await env.TOPIC_MAP.get(`verify:${token}`, { type: "json" });
-    if (!record || !Number.isSafeInteger(Number(record.uid))) {
-      return { ok: false, error: "验证链接无效或已过期，请返回 Telegram 重新获取" };
-    }
-    userId = Number(record.uid);
-    legacy = true;
+  const record = await getVerificationJson(`verify:${token}`, env);
+  if (!record || !Number.isSafeInteger(Number(record.uid))) {
+    return { ok: false, error: "验证链接无效或已过期，请返回 Telegram 重新获取" };
+  }
+  if (record.expiresAt && Number(record.expiresAt) <= Date.now()) {
+    return { ok: false, error: "验证链接已过期，请返回 Telegram 重新获取" };
   }
 
-  const response = await getVerificationStub(userId, env).fetch("https://verification/complete", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token, legacy }),
-  });
-  const result = await response.json();
-  if (!response.ok || !result.ok) return { ok: false, error: result.error || "验证已完成或链接已失效" };
+  const userId = Number(record.uid);
+  const existing = await getVerifiedRecord(userId, env);
+  if (!existing) {
+    await env.TOPIC_MAP.put(`verified:${userId}`, JSON.stringify({
+      verifiedAt: Date.now(),
+      verifiedThroughUpdateId: Number(record.updateId) || 0,
+    }));
+  }
 
-  if (legacy) {
-    try {
-      await env.TOPIC_MAP.delete(`verify:${token}`);
-    } catch (error) {
-      console.error("legacy verification token cleanup failed", { message: error.message });
-    }
+  // 状态提交后的清理失败不影响验证结果，剩余 token 会按 TTL 自动过期。
+  try {
+    await env.TOPIC_MAP.delete(`verify:${token}`);
+    const pendingKey = `verify_pending:${userId}`;
+    const pending = await getVerificationJson(pendingKey, env);
+    if (pending && pending.token === token) await env.TOPIC_MAP.delete(pendingKey);
+  } catch (error) {
+    console.error("verification token cleanup failed", { message: error instanceof Error ? error.message : String(error) });
   }
   return { ok: true, userId };
 }
@@ -394,7 +370,8 @@ async function handleVerifySubmit(request, env) {
     body: new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: responseToken }),
   });
   const verification = await verifyResponse.json();
-  if (!verification.success) {
+  const expectedHostname = new URL(env.PUBLIC_BASE || request.url).hostname;
+  if (!verification.success || verification.hostname !== expectedHostname) {
     return renderVerifyView({ title: "人机验证未通过", message: "请返回 Telegram 重新打开链接后再试。", statusCode: 400 });
   }
 
@@ -463,13 +440,6 @@ function escapeHtml(value) {
     '"': "&quot;",
     "'": "&#39;",
   })[character]);
-}
-
-function jsonResponse(value, status = 200) {
-  return new Response(JSON.stringify(value), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
 }
 
 // 按 thread_id 反查用户
