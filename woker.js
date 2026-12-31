@@ -1,44 +1,168 @@
-// Cloudflare Worker 入口（Telegram 答题验证 + 相册聚合：最多 10 张，2 秒超时 flush）
+// Cloudflare Worker 入口（Turnstile + Durable Object 验证状态 + 相册聚合）
+const VERIFICATION_TTL_MS = 15 * 60 * 1000;
+const VERIFICATION_RESEND_COOLDOWN_MS = 60 * 1000;
+
+// 每个 Telegram 用户对应一个实例，串行化验证更新并提供强一致存储。
+export class VerificationCoordinator {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+
+  async fetch(request) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      if (request.method !== "POST") return jsonResponse({ ok: false, error: "method not allowed" }, 405);
+      const url = new URL(request.url);
+      const body = await request.json();
+      if (url.pathname === "/message") return jsonResponse(await this.handleMessage(body));
+      if (url.pathname === "/complete") {
+        const result = await this.completeVerification(body);
+        return jsonResponse(result, result.ok ? 200 : 410);
+      }
+      return jsonResponse({ ok: false, error: "not found" }, 404);
+    });
+  }
+
+  async loadState() {
+    return (await this.ctx.storage.get("state")) || {
+      verified: false,
+      verifiedThroughUpdateId: 0,
+      lastGatedUpdateId: 0,
+      pending: null,
+      lastCompletedToken: null,
+    };
+  }
+
+  async handleMessage({ msg, updateId, publicBase }) {
+    const userId = Number(msg?.chat?.id);
+    if (!Number.isSafeInteger(userId) || !Number.isSafeInteger(updateId) || updateId < 0) {
+      throw new Error("invalid private verification update");
+    }
+
+    const state = await this.loadState();
+
+    // 平滑接管旧版本已经写入 KV 的验证状态。
+    if (!state.verified && await this.env.TOPIC_MAP.get(`verified:${userId}`)) {
+      state.verified = true;
+      state.verifiedAt = Date.now();
+      state.verifiedThroughUpdateId = 0;
+      state.pending = null;
+      await this.ctx.storage.put("state", state);
+    }
+
+    if (state.verified) {
+      // 验证完成前已经处理过的更新，即使重试也绝不能进入普通转发路径。
+      return { allow: updateId > Number(state.verifiedThroughUpdateId || 0) };
+    }
+
+    if (!this.env.TURNSTILE_SITEKEY || !this.env.TURNSTILE_SECRET) {
+      throw new Error("Turnstile is not configured");
+    }
+
+    state.lastGatedUpdateId = Math.max(Number(state.lastGatedUpdateId || 0), updateId);
+    const now = Date.now();
+    if (!state.pending || Number(state.pending.expiresAt) <= now) {
+      state.pending = {
+        token: `${userId}.${crypto.randomUUID()}`,
+        expiresAt: now + VERIFICATION_TTL_MS,
+        lastSentAt: 0,
+      };
+    }
+
+    const shouldSend = now - Number(state.pending.lastSentAt || 0) >= VERIFICATION_RESEND_COOLDOWN_MS;
+    // 先持久化 gated update 和 token；发送失败后重试仍复用同一 token。
+    await this.ctx.storage.put("state", state);
+    if (!shouldSend) return { allow: false };
+
+    const base = (this.env.PUBLIC_BASE || publicBase || "").replace(/\/$/, "");
+    if (!base) throw new Error("PUBLIC_BASE is not configured and request origin is unavailable");
+    const link = `${base}/verify?token=${encodeURIComponent(state.pending.token)}`;
+    const res = await tgCall(this.env, "sendMessage", {
+      chat_id: userId,
+      text: `⚠️ 请先完成人机验证：<a href="${escapeHtml(link)}">点击前往</a>\n\n验证链接 15 分钟内有效。验证完成后，请回到 Telegram 发送新消息。`,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+    if (!res.ok) {
+      throw new Error(`sendMessage verification link failed: ${res.error_code || "unknown"} ${res.description || ""}`);
+    }
+
+    state.pending.lastSentAt = Date.now();
+    await this.ctx.storage.put("state", state);
+    return { allow: false };
+  }
+
+  async completeVerification({ token, legacy = false }) {
+    const state = await this.loadState();
+    if (state.verified) {
+      // 仅允许原链接幂等重试，不能用任意 token 给已验证用户触发通知。
+      if (legacy || (token && token === state.lastCompletedToken)) return { ok: true };
+      return { ok: false, error: "验证链接无效" };
+    }
+
+    if (!legacy) {
+      if (!state.pending || state.pending.token !== token) return { ok: false, error: "验证链接无效，请重新获取" };
+      if (Number(state.pending.expiresAt) <= Date.now()) return { ok: false, error: "验证链接已过期，请重新获取" };
+    }
+    state.verified = true;
+    state.verifiedAt = Date.now();
+    state.verifiedThroughUpdateId = Number(state.lastGatedUpdateId || 0);
+    state.pending = null;
+    state.lastCompletedToken = legacy ? null : token;
+    await this.ctx.storage.put("state", state);
+    return { ok: true };
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     try {
-    if (request.method !== "POST") return new Response("OK");
+      const url = new URL(request.url);
+      if (url.pathname === "/verify") {
+        if (request.method === "GET") return renderVerifyPage(url, env);
+        if (request.method === "POST") return handleVerifySubmit(request, env);
+        return new Response("Method Not Allowed", { status: 405 });
+      }
 
-    let update;
-    try {
-      update = await request.json();
-    } catch {
+      if (request.method !== "POST") return new Response("OK");
+
+      let update;
+      try {
+        update = await request.json();
+      } catch {
+        return new Response("OK");
+      }
+
+      const msg = update.message;
+      if (!msg) return new Response("OK");
+
+      // 先尝试 flush 超时的媒体组（>2 秒未追加）
+      await flushExpiredMediaGroups(env, Date.now());
+
+      if (msg.chat && msg.chat.type === "private") {
+        const updateId = Number(update.update_id);
+        if (!Number.isSafeInteger(updateId)) return new Response("OK");
+        await handlePrivateMessage(msg, env, ctx, updateId, url.origin);
+        return new Response("OK");
+      }
+
+      const supergroupId = Number(env.SUPERGROUP_ID);
+      if (msg.chat && Number(msg.chat.id) === supergroupId) {
+        if (msg.forum_topic_closed && msg.message_thread_id) {
+          await markThreadClosed(msg.message_thread_id, env);
+          return new Response("OK");
+        }
+        if (msg.forum_topic_reopened && msg.message_thread_id) {
+          await markThreadReopened(msg.message_thread_id, env);
+          return new Response("OK");
+        }
+        if (msg.message_thread_id) {
+          await handleTopicMessage(msg, env, ctx);
+          return new Response("OK");
+        }
+      }
+
       return new Response("OK");
-    }
-
-    const msg = update.message;
-    if (!msg) return new Response("OK");
-
-    // 先尝试 flush 超时的媒体组（>2 秒未追加）
-    await flushExpiredMediaGroups(env, Date.now());
-
-    if (msg.chat && msg.chat.type === "private") {
-      await handlePrivateMessage(msg, env, ctx);
-      return new Response("OK");
-    }
-
-    const supergroupId = Number(env.SUPERGROUP_ID);
-    if (msg.chat && Number(msg.chat.id) === supergroupId) {
-      if (msg.forum_topic_closed && msg.message_thread_id) {
-        await markThreadClosed(msg.message_thread_id, env);
-        return new Response("OK");
-      }
-      if (msg.forum_topic_reopened && msg.message_thread_id) {
-        await markThreadReopened(msg.message_thread_id, env);
-        return new Response("OK");
-      }
-      if (msg.message_thread_id) {
-        await handleTopicMessage(msg, env, ctx);
-        return new Response("OK");
-      }
-    }
-
-    return new Response("OK");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error("worker-request-failed", { message });
@@ -55,13 +179,11 @@ export default {
 };
 
 // 私聊 -> 话题
-async function handlePrivateMessage(msg, env, ctx) {
+async function handlePrivateMessage(msg, env, ctx, updateId, publicBase) {
   const userId = msg.chat.id;
   const key = `user:${userId}`;
 
-  // Telegram 内答题验证。答题消息只用于验证，不会转发到客服群。
-  if (!(await handleVerificationMessage(msg, env))) return;
-
+  if (!(await handleVerificationMessage(msg, env, updateId, publicBase))) return;
   if (msg.text && msg.text.trim().toLowerCase().startsWith("/start")) return;
 
   let rec = await env.TOPIC_MAP.get(key, { type: "json" });
@@ -200,83 +322,153 @@ async function markThreadReopened(threadId, env) {
   }
 }
 
-// 答题验证状态
-async function isVerified(uid, env) {
-  const flag = await env.TOPIC_MAP.get(`verified:${uid}`);
-  return Boolean(flag);
-}
-
-const VERIFICATION_TTL_SECONDS = 900;
-
-async function handleVerificationMessage(msg, env) {
-  const userId = msg.chat.id;
-  if (await isVerified(userId, env)) return true;
-
-  const challengeKey = `challenge:${userId}`;
-  let challenge = await env.TOPIC_MAP.get(challengeKey, { type: "json" });
-  if (!challenge) {
-    challenge = createChallenge();
-    await env.TOPIC_MAP.put(challengeKey, JSON.stringify(challenge), {
-      expirationTtl: VERIFICATION_TTL_SECONDS,
-    });
-    await sendChallenge(userId, challenge, env);
-    return false;
-  }
-
-  if (isChallengeAnswer(msg.text, challenge.answer)) {
-    await env.TOPIC_MAP.put(`verified:${userId}`, "1");
-    await env.TOPIC_MAP.delete(challengeKey);
-    await tgCall(env, "sendMessage", {
-      chat_id: userId,
-      text: "✅ 验证成功！现在可以直接给我发送消息了。",
-    });
-    console.log("verified-set", { uid: userId });
-    return false;
-  }
-
-  await tgCall(env, "sendMessage", {
-    chat_id: userId,
-    text: `❌ 答案不正确，请再试一次：\n\n${challenge.question}`,
+// Turnstile 验证与 Durable Object 状态交互
+async function handleVerificationMessage(msg, env, updateId, publicBase) {
+  const stub = getVerificationStub(msg.chat.id, env);
+  const response = await stub.fetch("https://verification/message", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ msg, updateId, publicBase }),
   });
-  return false;
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "verification coordinator failed");
+  return Boolean(result.allow);
 }
 
-function createChallenge() {
-  const left = randomInt(10, 99);
-  const right = randomInt(10, 99);
-  const subtraction = randomInt(0, 1) === 1;
-  const first = subtraction ? Math.max(left, right) : left;
-  const second = subtraction ? Math.min(left, right) : right;
-  const operator = subtraction ? "-" : "+";
-  return {
-    question: `${first} ${operator} ${second} = ?`,
-    answer: subtraction ? first - second : first + second,
-  };
+function getVerificationStub(userId, env) {
+  const namespace = env.VERIFICATION_COORDINATOR;
+  if (!namespace) throw new Error("VERIFICATION_COORDINATOR binding is missing");
+  return namespace.get(namespace.idFromName(String(userId)));
 }
 
-function randomInt(min, max) {
-  return Math.floor(Math.random() * (max - min + 1)) + min;
+async function completeVerification(token, env) {
+  let userId;
+  let legacy = false;
+  const separator = token.indexOf(".");
+  if (separator > 0) {
+    userId = Number(token.slice(0, separator));
+    if (!Number.isSafeInteger(userId)) return { ok: false, error: "验证链接无效" };
+  } else {
+    // 兼容本次升级前、仍在 15 分钟有效期内的 Turnstile token。
+    const record = await env.TOPIC_MAP.get(`verify:${token}`, { type: "json" });
+    if (!record || !Number.isSafeInteger(Number(record.uid))) {
+      return { ok: false, error: "验证链接无效或已过期，请返回 Telegram 重新获取" };
+    }
+    userId = Number(record.uid);
+    legacy = true;
+  }
+
+  const response = await getVerificationStub(userId, env).fetch("https://verification/complete", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token, legacy }),
+  });
+  const result = await response.json();
+  if (!response.ok || !result.ok) return { ok: false, error: result.error || "验证已完成或链接已失效" };
+
+  if (legacy) {
+    try {
+      await env.TOPIC_MAP.delete(`verify:${token}`);
+    } catch (error) {
+      console.error("legacy verification token cleanup failed", { message: error.message });
+    }
+  }
+  return { ok: true, userId };
 }
 
-function isChallengeAnswer(value, expected) {
-  if (typeof value !== "string") return false;
-  const normalized = value
-    .trim()
-    .replace(/[０-９]/g, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xff10 + 0x30));
-  return /^-?\d+$/.test(normalized) && Number(normalized) === expected;
+async function handleVerifySubmit(request, env) {
+  if (!env.TURNSTILE_SECRET || !env.TURNSTILE_SITEKEY) {
+    return renderVerifyView({ title: "验证未配置", message: "请联系管理员完成 Turnstile 配置。", statusCode: 500 });
+  }
+
+  const form = await request.formData();
+  const responseToken = form.get("cf-turnstile-response");
+  const token = form.get("token");
+  if (!responseToken || !token) {
+    return renderVerifyView({ title: "验证参数不完整", message: "请刷新页面或返回 Telegram 重新获取链接。", statusCode: 400 });
+  }
+
+  const verifyResponse = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: responseToken }),
+  });
+  const verification = await verifyResponse.json();
+  if (!verification.success) {
+    return renderVerifyView({ title: "人机验证未通过", message: "请返回 Telegram 重新打开链接后再试。", statusCode: 400 });
+  }
+
+  const completion = await completeVerification(token, env);
+  if (!completion.ok) {
+    return renderVerifyView({ title: "验证链接已失效", message: completion.error, statusCode: 410 });
+  }
+
+  // 验证状态已经持久化；通知失败不能回滚状态，也不能导致旧 Telegram 更新被转发。
+  try {
+    const notice = await tgCall(env, "sendMessage", {
+      chat_id: completion.userId,
+      text: "✅ 人机验证成功，请回到 Telegram 发送新消息。",
+    });
+    if (!notice.ok) console.error("verification confirmation failed", { error_code: notice.error_code });
+  } catch (error) {
+    console.error("verification confirmation failed", { message: error.message });
+  }
+
+  return renderVerifyView({ title: "验证成功", message: "请回到 Telegram 发送新消息。" });
 }
 
-async function sendChallenge(userId, challenge, env) {
-  await tgCall(env, "sendMessage", {
-    chat_id: userId,
-    text: [
-      "👋 欢迎使用，请先完成一个简单的数字验证。",
-      "请直接回复答案数字：",
-      "",
-      challenge.question,
-      "",
-      "验证有效期 15 分钟，答对后即可开始对话。",
-    ].join("\n"),
+function renderVerifyPage(url, env) {
+  const token = url.searchParams.get("token") || "";
+  if (!token) {
+    return renderVerifyView({ title: "验证链接无效", message: "请返回 Telegram 重新获取验证链接。", statusCode: 400 });
+  }
+  if (!env.TURNSTILE_SITEKEY || !env.TURNSTILE_SECRET) {
+    return renderVerifyView({ title: "验证未配置", message: "请联系管理员完成 Turnstile 配置。", statusCode: 500 });
+  }
+
+  const content = `<form method="POST" action="/verify">
+    <div class="cf-turnstile" data-sitekey="${escapeHtml(env.TURNSTILE_SITEKEY)}"></div>
+    <input type="hidden" name="token" value="${escapeHtml(token)}">
+    <button type="submit">提交验证</button>
+  </form>
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>`;
+  return renderVerifyView({ title: "请完成人机验证", message: "验证完成后，请回到 Telegram 发送新消息。", content });
+}
+
+function renderVerifyView({ title, message, content = "", statusCode = 200 }) {
+  const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>${escapeHtml(title)}</title>
+  <style>
+    body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f5f7fb;color:#172033;font:16px system-ui,sans-serif}
+    main{width:min(440px,90vw);padding:32px;box-sizing:border-box;background:#fff;border-radius:18px;box-shadow:0 16px 50px #17203318}
+    h1{font-size:24px;margin-top:0}p{color:#526079;line-height:1.6}form{display:grid;gap:22px;margin-top:24px}
+    button{border:0;border-radius:10px;padding:13px;background:#3460ff;color:#fff;font-size:16px;cursor:pointer}
+  </style>
+</head>
+<body><main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p>${content}</main></body>
+</html>`;
+  return new Response(html, { status: statusCode, headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[character]);
+}
+
+function jsonResponse(value, status = 200) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
   });
 }
 
